@@ -237,9 +237,11 @@ def is_ollama_running() -> bool:
 
 
 def get_groq_key() -> str:
-    """Return Groq API key from Streamlit secrets or session state."""
+    """Return Groq API key — checks secrets first, then session state."""
     try:
-        return st.secrets.get("GROQ_API_KEY", "")
+        key = st.secrets.get("GROQ_API_KEY", "")
+        if key:
+            return key
     except Exception:
         pass
     return st.session_state.settings.get("groq_key", "")
@@ -736,13 +738,13 @@ with st.sidebar:
 
         # ── Groq tab (cloud fallback) ──────────────────────
         st.markdown("**☁️ Groq** — free cloud AI (always online)")
-        existing_key = st.session_state.settings.get("groq_key", "") or (
-            st.secrets.get("GROQ_API_KEY", "") if hasattr(st, "secrets") else ""
-        )
-        key_display = "••••••••" + existing_key[-4:] if existing_key else ""
+        saved_key = get_groq_key()
+        if saved_key:
+            st.success(f"✓ Key saved (ends …{saved_key[-4:]})")
+
         groq_input = st.text_input(
-            "Groq API Key (free)",
-            value=key_display if existing_key else "",
+            "Groq API Key" + (" — paste new key to update" if saved_key else " (free)"),
+            value="",
             type="password",
             placeholder="gsk_...",
             help="Free at console.groq.com — no credit card",
@@ -750,16 +752,17 @@ with st.sidebar:
         gmodel = st.selectbox(
             "Groq model",
             GROQ_MODELS,
-            index=0,
+            index=GROQ_MODELS.index(st.session_state.settings.get("groq_model", GROQ_MODELS[0]))
+                  if st.session_state.settings.get("groq_model") in GROQ_MODELS else 0,
             help="llama-3.3-70b is the most powerful free model",
         )
         if st.button("Save Groq Key", use_container_width=True, key="save_groq"):
             key_val = groq_input.strip()
-            if key_val and not key_val.startswith("••"):
+            if key_val:
                 st.session_state.settings["groq_key"] = key_val
                 st.session_state.settings["groq_model"] = gmodel
                 SETTINGS_FILE.write_text(json.dumps(st.session_state.settings, indent=2))
-                st.success("Groq key saved!")
+                st.success("✓ Groq key saved! Refresh the page.")
             else:
                 st.session_state.settings["groq_model"] = gmodel
                 SETTINGS_FILE.write_text(json.dumps(st.session_state.settings, indent=2))
