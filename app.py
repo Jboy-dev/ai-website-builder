@@ -237,23 +237,46 @@ def is_ollama_running() -> bool:
 
 
 def get_groq_key() -> str:
-    """Return Groq API key — checks secrets first, then session state."""
+    """Always read fresh from disk so stale session state never returns wrong key."""
+    try:
+        if SETTINGS_FILE.exists():
+            data = json.loads(SETTINGS_FILE.read_text())
+            key = data.get("groq_key", "").strip()
+            if key:
+                return key
+    except Exception:
+        pass
     try:
         key = st.secrets.get("GROQ_API_KEY", "")
         if key:
             return key
     except Exception:
         pass
-    return st.session_state.settings.get("groq_key", "")
+    return st.session_state.get("settings", {}).get("groq_key", "")
 
 
 def get_active_backend() -> str:
-    """Return 'ollama' or 'groq' depending on what's available."""
-    if is_ollama_running():
-        return "ollama"
+    """Groq wins when key is set (70B model >> local 4B). Ollama is fallback."""
     if get_groq_key():
         return "groq"
+    if is_ollama_running():
+        return "ollama"
     return "none"
+
+
+def get_model_display_name() -> str:
+    """Human-readable name of the active model for spinners."""
+    backend = get_active_backend()
+    if backend == "groq":
+        try:
+            data = json.loads(SETTINGS_FILE.read_text()) if SETTINGS_FILE.exists() else {}
+            return data.get("groq_model", GROQ_MODELS[0])
+        except Exception:
+            return GROQ_MODELS[0]
+    if backend == "ollama":
+        models = get_ollama_models()
+        return st.session_state.get("settings", {}).get("model") or pick_best_model(models)
+    return "AI"
 
 
 def load_knowledge_base():
@@ -664,7 +687,10 @@ def call_ai(project: dict, user_message: str) -> str:
 
     elif backend == "groq":
         groq_key = get_groq_key()
-        model = st.session_state.settings.get("groq_model", GROQ_MODELS[0])
+        try:
+            model = json.loads(SETTINGS_FILE.read_text()).get("groq_model", GROQ_MODELS[0]) if SETTINGS_FILE.exists() else GROQ_MODELS[0]
+        except Exception:
+            model = GROQ_MODELS[0]
         resp = requests.post(
             f"{GROQ_BASE_URL}/chat/completions",
             headers={"Authorization": f"Bearer {groq_key}", "Content-Type": "application/json"},
@@ -1041,10 +1067,7 @@ with chat_col:
             "timestamp": datetime.datetime.now().isoformat(),
         })
 
-        _active = get_active_backend()
-        _mname = (st.session_state.settings.get("model") or pick_best_model(available_models)) if _active == "ollama" \
-                 else st.session_state.settings.get("groq_model", GROQ_MODELS[0])
-        with st.spinner(f"🤖 {_mname} is building your website… (may take 30–90s)"):
+        with st.spinner(f"🤖 {get_model_display_name()} is building your website… (may take 30–90s)"):
             try:
                 reply = call_ai(project, full_msg)
 
@@ -1180,8 +1203,7 @@ if not project.get("messages"):
                     "content": full_msg,
                     "timestamp": datetime.datetime.now().isoformat(),
                 })
-                model_name = st.session_state.settings.get("model") or pick_best_model(available_models)
-                with st.spinner(f"🤖 {model_name} is building your website… (may take 30–90s)"):
+                with st.spinner(f"🤖 {get_model_display_name()} is building your website… (may take 30–90s)"):
                     try:
                         reply = call_ai(project, full_msg)
                         project["messages"].append({
