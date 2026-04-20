@@ -1,11 +1,10 @@
 """
 AI Website Builder Pro
-- 100% FREE — powered by local Ollama AI (no API key, no cost, no limits)
-- Chat-based website creation and editing
-- Unlimited projects with full history
-- Self-learning knowledge base (updates every 6 hours)
-- Guitar/audio connection for music-inspired designs
-- Local network deployment
+- Always online via Streamlit Community Cloud (free hosting)
+- Local: powered by Ollama (no API key, offline)
+- Cloud: powered by Groq free tier (llama-3.3-70b, no credit card)
+- Auto-detects which backend to use
+- Unlimited projects, full chat history, self-learning, guitar support
 """
 
 import streamlit as st
@@ -66,8 +65,19 @@ KNOWLEDGE_FILE = KNOWLEDGE_DIR / "knowledge_base.json"
 SETTINGS_FILE = KNOWLEDGE_DIR / "settings.json"
 
 OLLAMA_BASE_URL = "http://localhost:11434"
+GROQ_BASE_URL = "https://api.groq.com/openai/v1"
 
-# Preferred models in order — first one found wins
+# Groq free-tier models (best for website generation, ordered by quality)
+GROQ_MODELS = [
+    "llama-3.3-70b-versatile",
+    "llama-3.1-70b-versatile",
+    "llama3-70b-8192",
+    "mixtral-8x7b-32768",
+    "llama-3.1-8b-instant",
+    "llama3-8b-8192",
+]
+
+# Preferred local Ollama models in order — first one found wins
 PREFERRED_MODELS = [
     "qwen2.5-coder:7b",
     "qwen2.5-coder:3b",
@@ -216,6 +226,32 @@ def pick_best_model(available: list[str]) -> str:
             if avail.startswith(preferred.split(":")[0]):
                 return avail
     return available[0] if available else "llama3.2"
+
+
+def is_ollama_running() -> bool:
+    try:
+        r = requests.get(f"{OLLAMA_BASE_URL}/api/tags", timeout=3)
+        return r.ok and bool(r.json().get("models"))
+    except Exception:
+        return False
+
+
+def get_groq_key() -> str:
+    """Return Groq API key from Streamlit secrets or session state."""
+    try:
+        return st.secrets.get("GROQ_API_KEY", "")
+    except Exception:
+        pass
+    return st.session_state.settings.get("groq_key", "")
+
+
+def get_active_backend() -> str:
+    """Return 'ollama' or 'groq' depending on what's available."""
+    if is_ollama_running():
+        return "ollama"
+    if get_groq_key():
+        return "groq"
+    return "none"
 
 
 def load_knowledge_base():
@@ -593,37 +629,52 @@ h1, h2, h3 { color: #e8e8f8; }
 
 
 # ─────────────────────────────────────────────
-# OLLAMA API CALL  (100% free, local)
+# AI CALL — auto-selects Ollama (local) or Groq (cloud)
 # ─────────────────────────────────────────────
-def call_ai(project: dict, user_message: str) -> str:
-    model = st.session_state.settings.get("model", "")
-    if not model:
-        available = get_ollama_models()
-        model = pick_best_model(available)
-        st.session_state.settings["model"] = model
-
-    history = project.get("messages", [])[-30:]
-    msgs = [{"role": "system", "content": build_system_prompt()}]
-
+def _build_messages(project: dict, user_message: str) -> list:
+    system = build_system_prompt()
     if project.get("html"):
-        msgs[0]["content"] += (
+        system += (
             "\n\n[This project already has a website. When the user asks to edit, "
             "output the COMPLETE updated file — never skip or truncate sections.]"
         )
-
-    for m in history:
+    msgs = [{"role": "system", "content": system}]
+    for m in project.get("messages", [])[-30:]:
         msgs.append({"role": m["role"], "content": m["content"]})
     msgs.append({"role": "user", "content": user_message})
+    return msgs
 
-    # Call Ollama via REST (works even without the ollama Python package)
-    resp = requests.post(
-        f"{OLLAMA_BASE_URL}/api/chat",
-        json={"model": model, "messages": msgs, "stream": False},
-        timeout=300,
-    )
-    if not resp.ok:
-        raise RuntimeError(f"Ollama error {resp.status_code}: {resp.text[:200]}")
-    return resp.json()["message"]["content"]
+
+def call_ai(project: dict, user_message: str) -> str:
+    msgs = _build_messages(project, user_message)
+    backend = get_active_backend()
+
+    if backend == "ollama":
+        model = st.session_state.settings.get("model") or pick_best_model(get_ollama_models())
+        resp = requests.post(
+            f"{OLLAMA_BASE_URL}/api/chat",
+            json={"model": model, "messages": msgs, "stream": False},
+            timeout=300,
+        )
+        if not resp.ok:
+            raise RuntimeError(f"Ollama error {resp.status_code}: {resp.text[:300]}")
+        return resp.json()["message"]["content"]
+
+    elif backend == "groq":
+        groq_key = get_groq_key()
+        model = st.session_state.settings.get("groq_model", GROQ_MODELS[0])
+        resp = requests.post(
+            f"{GROQ_BASE_URL}/chat/completions",
+            headers={"Authorization": f"Bearer {groq_key}", "Content-Type": "application/json"},
+            json={"model": model, "messages": msgs, "max_tokens": 8000, "temperature": 0.7},
+            timeout=120,
+        )
+        if not resp.ok:
+            raise RuntimeError(f"Groq error {resp.status_code}: {resp.text[:300]}")
+        return resp.json()["choices"][0]["message"]["content"]
+
+    else:
+        raise RuntimeError("No AI backend available. Start Ollama locally or add a Groq API key.")
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -655,27 +706,65 @@ with st.sidebar:
     st.divider()
 
     # ── Settings ─────────────────────────────────────────────
-    with st.expander("⚙️ AI Model (Free / Local)", expanded=True):
-        available_models = get_ollama_models()
-        if available_models:
-            current_model = st.session_state.settings.get("model") or pick_best_model(available_models)
+    backend = get_active_backend()
+    expander_label = {
+        "ollama": "⚙️ AI — Ollama (Local, Free)",
+        "groq": "⚙️ AI — Groq Cloud (Free)",
+        "none": "⚙️ AI Setup Required",
+    }[backend]
+
+    with st.expander(expander_label, expanded=(backend == "none")):
+        # ── Ollama tab ─────────────────────────────────────
+        ollama_models = get_ollama_models()
+        if ollama_models:
+            st.markdown("**🟢 Ollama running** (local, offline, free)")
+            current_model = st.session_state.settings.get("model") or pick_best_model(ollama_models)
             try:
-                default_idx = available_models.index(current_model)
+                idx = ollama_models.index(current_model)
             except ValueError:
-                default_idx = 0
-            model = st.selectbox("Ollama Model", available_models, index=default_idx,
-                                 help="All models run locally — 100% free")
-            if st.button("💾 Use This Model", use_container_width=True):
+                idx = 0
+            model = st.selectbox("Local model", ollama_models, index=idx)
+            if st.button("Use this model", use_container_width=True, key="save_ollama"):
                 st.session_state.settings["model"] = model
                 SETTINGS_FILE.write_text(json.dumps(st.session_state.settings, indent=2))
-                st.success(f"Now using: {model}")
-            st.markdown(f"**Active:** `{current_model}`")
-            st.caption("Want a better model? Run in terminal:\n`ollama pull qwen2.5-coder:7b`")
+                st.success(f"Using {model}")
+            st.caption("Better model: `ollama pull qwen2.5-coder:7b`")
         else:
-            st.error("Ollama is not running.")
-            st.markdown("Start it with:\n```\nollama serve\n```")
-            if st.button("🔄 Retry", use_container_width=True):
-                st.rerun()
+            st.markdown("**⚫ Ollama** — not running locally")
+
+        st.divider()
+
+        # ── Groq tab (cloud fallback) ──────────────────────
+        st.markdown("**☁️ Groq** — free cloud AI (always online)")
+        existing_key = st.session_state.settings.get("groq_key", "") or (
+            st.secrets.get("GROQ_API_KEY", "") if hasattr(st, "secrets") else ""
+        )
+        key_display = "••••••••" + existing_key[-4:] if existing_key else ""
+        groq_input = st.text_input(
+            "Groq API Key (free)",
+            value=key_display if existing_key else "",
+            type="password",
+            placeholder="gsk_...",
+            help="Free at console.groq.com — no credit card",
+        )
+        gmodel = st.selectbox(
+            "Groq model",
+            GROQ_MODELS,
+            index=0,
+            help="llama-3.3-70b is the most powerful free model",
+        )
+        if st.button("Save Groq Key", use_container_width=True, key="save_groq"):
+            key_val = groq_input.strip()
+            if key_val and not key_val.startswith("••"):
+                st.session_state.settings["groq_key"] = key_val
+                st.session_state.settings["groq_model"] = gmodel
+                SETTINGS_FILE.write_text(json.dumps(st.session_state.settings, indent=2))
+                st.success("Groq key saved!")
+            else:
+                st.session_state.settings["groq_model"] = gmodel
+                SETTINGS_FILE.write_text(json.dumps(st.session_state.settings, indent=2))
+                st.info("Model updated.")
+        st.caption("[Get free Groq key →](https://console.groq.com)")
 
     st.divider()
 
@@ -798,37 +887,38 @@ with st.sidebar:
 # MAIN AREA
 # ═══════════════════════════════════════════════════════════════
 
-# ── Check Ollama is running ───────────────────────────────────
+# ── Check AI backend is available ────────────────────────────
 available_models = get_ollama_models()
-if not available_models:
+_backend = get_active_backend()
+
+if _backend == "none":
     st.markdown("""
     # 🌐 AI Website Builder Pro
-    ### 100% Free — No API Key Needed
+    ### No AI backend connected yet
 
-    This app uses **Ollama** to run AI locally on your computer.
-    It costs nothing and has no limits.
+    Pick **one** of these free options:
 
     ---
 
-    ### Ollama isn't running. Start it:
+    #### Option A — Groq Cloud (works everywhere, always online)
+    1. Go to **[console.groq.com](https://console.groq.com)** → sign up free (no credit card)
+    2. Create an API key
+    3. Paste it into **⚙️ AI Setup** in the sidebar
+    4. Done — the app works from any device, even when your laptop is off
 
-    Open a terminal and run:
-    ```
-    ollama serve
-    ```
+    ---
 
+    #### Option B — Ollama Local (works offline, on your laptop)
+    ```bash
+    ollama serve                          # start Ollama
+    ollama pull qwen2.5-coder:7b          # pull a model
+    ```
     Then refresh this page.
 
     ---
-
-    **Don't have Ollama?** Download it free at **ollama.com**
-
-    **Want the best website-building model?**
-    ```
-    ollama pull qwen2.5-coder:7b
-    ```
+    Both options are **100% free**.
     """)
-    if st.button("🔄 I started Ollama — Refresh", type="primary"):
+    if st.button("🔄 Refresh after setup", type="primary"):
         st.rerun()
     st.stop()
 
@@ -948,8 +1038,10 @@ with chat_col:
             "timestamp": datetime.datetime.now().isoformat(),
         })
 
-        model_name = st.session_state.settings.get("model") or pick_best_model(available_models)
-        with st.spinner(f"🤖 {model_name} is building your website… (may take 30–90s)"):
+        _active = get_active_backend()
+        _mname = (st.session_state.settings.get("model") or pick_best_model(available_models)) if _active == "ollama" \
+                 else st.session_state.settings.get("groq_model", GROQ_MODELS[0])
+        with st.spinner(f"🤖 {_mname} is building your website… (may take 30–90s)"):
             try:
                 reply = call_ai(project, full_msg)
 
